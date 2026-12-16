@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF 染色體智能切圖與去背工具 | Chromosome PNG Extractor</title>
+  <!-- 載入 Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- 載入 PDF.js 解析 PDF -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <!-- 載入 JSZip 打包下載所有 PNG -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <style>
+    body {
+      font-family: "Inter", "Microsoft JhengHei", sans-serif;
+      background-color: #0f172a;
+      color: #f8fafc;
+    }
+    /* 透明棋盤格背景，方便檢視去背效果 */
+    .checkerboard {
+      background-color: #1e293b;
+      background-image:
+        linear-gradient(45deg, #334155 25%, transparent 25%),
+        linear-gradient(-45deg, #334155 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #334155 75%),
+        linear-gradient(-45deg, transparent 75%, #334155 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+    }
+    #pdfCanvas {
+      cursor: crosshair;
+      display: block;
+      transform-origin: top left;
+    }
+    .grabbing-cursor {
+      cursor: grabbing !important;
+    }
+    .grab-cursor {
+      cursor: grab !important;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- 頂部導覽與操作列 -->
+  <header class="bg-slate-900 border-b border-slate-800 px-6 py-4 sticky top-0 z-30 shadow-lg">
+    <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-xl font-bold text-sky-400 flex items-center gap-2">
+          <span>✂️ PDF 染色體智能切圖與透明去背工具</span>
+        </h1>
+        <p class="text-xs text-slate-400 mt-1">
+          全畫面自動偵測或縮放手動框選裁切透明底 PNG，支援 chromosome1~22+Y 與 karyogram1~22+X 雙套命名匯出
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold px-4 py-2 rounded-lg cursor-pointer transition shadow">
+          📂 上傳 PDF 或圖片
+          <input type="file" id="fileInput" accept=".pdf,image/*" class="hidden" />
+        </label>
+
+        <button id="autoDetectBtn" disabled class="bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold px-4 py-2 rounded-lg transition shadow">
+          ✨ 自動偵測全圖染色體
+        </button>
+
+        <button id="sortHeightBtn" disabled class="bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white px-3 py-2 rounded-lg text-sm transition">
+          📏 依長度排序 (1→23)
+        </button>
+
+        <button id="downloadZipBtn" disabled class="bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold px-4 py-2 rounded-lg transition shadow">
+          📦 打包下載 ZIP (PIC/)
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 狀態提示與參數設定列 -->
+  <div id="statusBanner" class="bg-slate-800/80 border-b border-slate-700 px-6 py-2.5 text-sm text-sky-300 flex flex-wrap justify-between items-center gap-3">
+    <span id="statusText">請先點擊右上角「上傳 PDF 或圖片」，載入染色體圖檔或 PDF。</span>
+    <div class="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+      <!-- 預設輸出命名套組選擇 -->
+      <label class="flex items-center gap-2 bg-slate-900/90 px-3 py-1.5 rounded-lg border border-slate-700">
+        <span class="text-amber-300 font-bold">預設輸出命名套組：</span>
+        <select id="presetSelect" class="bg-slate-800 text-white border border-slate-600 rounded px-2 py-0.5 font-medium focus:outline-none focus:border-sky-400">
+          <option value="chromoY">套組 A：chromosome1~22 + chromosomeY</option>
+          <option value="karyoX">套組 B：karyogram1~22 + karyogramX</option>
+        </select>
+      </label>
+
+      <!-- 去背白底閾值 -->
+      <label class="flex items-center gap-2">
+        <span>去背白底閾值：</span>
+        <input type="range" id="thresholdRange" min="180" max="250" value="225" class="accent-sky-400" />
+        <span id="thresholdVal" class="font-mono text-sky-400">225</span>
+      </label>
+    </div>
+  </div>
+
+  <!-- 主工作區 -->
+  <main class="max-w-7xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1">
+
+    <!-- 左側：PDF 畫布與縮放手動框選區 (7欄) -->
+    <section class="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col">
+      <div class="flex flex-wrap justify-between items-center pb-3 mb-3 border-b border-slate-800 gap-2">
+        <div>
+          <h2 class="font-bold text-slate-200 text-base">📄 原始文件畫布（拖曳新增框選 / 點擊紅框刪除）</h2>
+          <p class="text-[11px] text-slate-400 mt-0.5">提示：可使用下方縮放按鈕或 <kbd class="bg-slate-800 px-1 rounded">Ctrl + 滾輪</kbd> 縮放；按住 <kbd class="bg-slate-800 px-1 rounded">空白鍵</kbd> 或右鍵可拖曳移動視角</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <!-- 縮放控制按鈕 -->
+          <div class="flex items-center bg-slate-800 border border-slate-700 rounded-lg overflow-hidden mr-1">
+            <button id="zoomOutBtn" title="縮小" class="px-2.5 py-1 text-slate-200 hover:bg-slate-700 font-bold text-sm">－</button>
+            <span id="zoomLevelText" class="px-2 py-1 text-xs font-mono text-sky-300 min-w-[52px] text-center">100%</span>
+            <button id="zoomInBtn" title="放大" class="px-2.5 py-1 text-slate-200 hover:bg-slate-700 font-bold text-sm">＋</button>
+            <button id="zoomFitBtn" title="適合視窗寬度" class="px-2 py-1 text-xs text-slate-300 hover:bg-slate-700 border-l border-slate-700">適合</button>
+            <button id="zoom100Btn" title="原始 100% 大小" class="px-2 py-1 text-xs text-slate-300 hover:bg-slate-700 border-l border-slate-700">1:1</button>
+          </div>
+
+          <button id="clearBoxesBtn" class="text-xs bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 px-2.5 py-1.5 rounded-lg">
+            🗑️ 清除全部
+          </button>
+        </div>
+      </div>
+
+      <div id="canvasWrapper" class="relative flex-1 bg-slate-950 rounded-lg border border-dashed border-slate-700 overflow-auto min-h-[540px] max-h-[680px] p-2">
+        <div id="dropPlaceholder" class="h-full min-h-[500px] flex flex-col items-center justify-center text-center p-8 text-slate-400">
+          <div class="text-4xl mb-3">📑</div>
+          <p class="font-medium text-slate-300">將 PDF 或圖片拖曳至此處，或點擊上方按鈕上傳</p>
+          <p class="text-xs mt-2 text-slate-500">支援全畫面自動偵測與自由縮放精準手動裁切，所有運算皆在瀏覽器本地完成</p>
+        </div>
+        <div id="canvasContainer" class="hidden inline-block relative">
+          <canvas id="pdfCanvas" class="rounded shadow-lg"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右側：透明底 PNG 預覽與命名管理區 (5欄) -->
+    <section class="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col">
+      <div class="flex justify-between items-center pb-3 mb-3 border-b border-slate-800">
+        <h2 class="font-bold text-slate-200 text-base">🧬 透明底 PNG 輸出預覽</h2>
+        <span id="countBadge" class="text-xs bg-sky-500/20 text-sky-300 border border-sky-500/40 px-2.5 py-1 rounded-full font-bold">
+          已擷取 0 / 23 張
+        </span>
+      </div>
+
+      <p id="presetHintText" class="text-xs text-slate-400 mb-3 leading-relaxed">
+        💡 目前使用 <span class="text-sky-300 font-bold">套組 A</span>：第 1~22 張自動命名為 <code class="text-sky-300">chromosome1</code> ~ <code class="text-sky-300">chromosome22</code>，第 23 張自動命名為 <code class="text-amber-300">chromosomeY</code>（可隨時在下方修改每張檔名）。
+      </p>
+
+      <div id="previewGrid" class="grid grid-cols-3 sm:grid-cols-4 gap-3 overflow-y-auto max-h-[620px] pr-1 content-start">
+        <!-- 動態產生去背預覽卡片 -->
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    // 設定 PDF.js Worker
+    pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+    const fileInput = document.getElementById("fileInput");
+    const canvasWrapper = document.getElementById("canvasWrapper");
+    const canvasContainer = document.getElementById("canvasContainer");
+    const dropPlaceholder = document.getElementById("dropPlaceholder");
+    const pdfCanvas = document.getElementById("pdfCanvas");
+    const ctx = pdfCanvas.getContext("2d", { willReadFrequently: true });
+
+    const autoDetectBtn = document.getElementById("autoDetectBtn");
+    const sortHeightBtn = document.getElementById("sortHeightBtn");
+    const downloadZipBtn = document.getElementById("downloadZipBtn");
+    const clearBoxesBtn = document.getElementById("clearBoxesBtn");
+    const thresholdRange = document.getElementById("thresholdRange");
+    const thresholdVal = document.getElementById("thresholdVal");
+    const presetSelect = document.getElementById("presetSelect");
+    const presetHintText = document.getElementById("presetHintText");
+    const previewGrid = document.getElementById("previewGrid");
+    const countBadge = document.getElementById("countBadge");
+    const statusText = document.getElementById("statusText");
+
+    // 縮放控制元件
+    const zoomOutBtn = document.getElementById("zoomOutBtn");
+    const zoomInBtn = document.getElementById("zoomInBtn");
+    const zoomFitBtn = document.getElementById("zoomFitBtn");
+    const zoom100Btn = document.getElementById("zoom100Btn");
+    const zoomLevelText = document.getElementById("zoomLevelText");
+
+    // 儲存原始高解析度未畫紅框的 ImageData
+    let cleanImageData = null;
+    // 框選物件陣列: { id, x, y, w, h, indexNum, customName }
+    let cropBoxes = [];
+    let isDrawing = false;
+    let startX = 0;
+    let startY = 0;
+    let currentRect = null;
+
+    // 畫布縮放與平移狀態
+    let zoomScale = 1.0;
+    let isSpacePressed = false;
+    let isPanning = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panScrollLeft = 0;
+    let panScrollTop = 0;
+
+    function setStatus(msg) {
+      statusText.textContent = msg;
+    }
+
+    /**
+     * 根據選擇的輸出命名套組與序號產生預設檔名（不含副檔名）
+     * 套組 A (chromoY): chromosome1 ~ chromosome22, 第23張為 chromosomeY
+     * 套組 B (karyoX): karyogram1 ~ karyogram22, 第23張為 karyogramX
+     */
+    function getDefaultFileName(indexNum) {
+      const mode = presetSelect.value;
+      if (mode === "chromoY") {
+        if (indexNum === 23) return "chromosomeY";
+        return `chromosome${indexNum}`;
+      } else {
+        if (indexNum === 23) return "karyogramX";
+        return `karyogram${indexNum}`;
+      }
+    }
+
+    // 監聽預設命名套組切換
+    presetSelect.addEventListener("change", () => {
+      const mode = presetSelect.value;
+      if (mode === "chromoY") {
+        presetHintText.innerHTML = `💡 目前使用 <span class="text-sky-300 font-bold">套組 A</span>：第 1~22 張自動命名為 <code class="text-sky-300">chromosome1</code> ~ <code class="text-sky-300">chromosome22</code>，第 23 張自動命名為 <code class="text-amber-300">chromosomeY</code>（可隨時在下方手動修改）。`;
+      } else {
+        presetHintText.innerHTML = `💡 目前使用 <span class="text-emerald-300 font-bold">套組 B</span>：第 1~22 張自動命名為 <code class="text-emerald-300">karyogram1</code> ~ <code class="text-emerald-300">karyogram22</code>，第 23 張自動命名為 <code class="text-amber-300">karyogramX</code>（可隨時在下方手動修改）。`;
+      }
+
+      // 更新所有未自訂覆寫的框選名稱
+      cropBoxes.forEach((box, i) => {
+        box.indexNum = i + 1;
+        box.fileName = getDefaultFileName(box.indexNum);
+      });
+      redrawCanvas();
+      renderPreviews();
+      setStatus(`已切換輸出命名套組為：${mode === "chromoY" ? "chromosome1~22 + Y" : "karyogram1~22 + X"}`);
+    });
+
+    // 監聽去背閾值調整
+    thresholdRange.addEventListener("input", () => {
+      thresholdVal.textContent = thresholdRange.value;
+      renderPreviews();
+    });
+
+    // 縮放功能實作
+    function applyZoom(newScale) {
+      if (!cleanImageData) return;
+      zoomScale = Math.min(4.0, Math.max(0.15, newScale));
+      const displayW = Math.round(pdfCanvas.width * zoomScale);
+      const displayH = Math.round(pdfCanvas.height * zoomScale);
+      pdfCanvas.style.width = `${displayW}px`;
+      pdfCanvas.style.height = `${displayH}px`;
+      zoomLevelText.textContent = `${Math.round(zoomScale * 100)}%`;
+    }
+
+    function fitCanvasToWrapper() {
+      if (!cleanImageData) return;
+      const availW = canvasWrapper.clientWidth - 24;
+      const fitScale = availW / pdfCanvas.width;
+      applyZoom(fitScale);
+    }
+
+    zoomInBtn.addEventListener("click", () => applyZoom(zoomScale + 0.15));
+    zoomOutBtn.addEventListener("click", () => applyZoom(zoomScale - 0.15));
+    zoom100Btn.addEventListener("click", () => applyZoom(1.0));
+    zoomFitBtn.addEventListener("click", fitCanvasToWrapper);
+
+    // 支援 Ctrl + 滑鼠滾輪縮放畫布
+    canvasWrapper.addEventListener("wheel", (e) => {
+      if (!cleanImageData) return;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.12 : -0.12;
+        applyZoom(zoomScale + delta);
+      }
+    }, { passive: false });
+
+    // 支援空白鍵按住拖曳平移視角
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "SELECT") {
+        isSpacePressed = true;
+        pdfCanvas.classList.add("grab-cursor");
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "Space") {
+        isSpacePressed = false;
+        isPanning = false;
+        pdfCanvas.classList.remove("grab-cursor", "grabbing-cursor");
+      }
+    });
+
+    // 支援檔案上傳與拖曳
+    fileInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) {
+        handleFile(e.target.files[0]);
+      }
+    });
+
+    canvasWrapper.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      canvasWrapper.classList.add("border-sky-400");
+    });
+
+    canvasWrapper.addEventListener("dragleave", () => {
+      canvasWrapper.classList.remove("border-sky-400");
+    });
+
+    canvasWrapper.addEventListener("drop", (e) => {
+      e.preventDefault();
+      canvasWrapper.classList.remove("border-sky-400");
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        handleFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    /**
+     * 讀取 PDF 或圖片並渲染至高解析度 Canvas
+     */
+    async function handleFile(file) {
+      setStatus(`正在高解析度解析檔案：${file.name}...`);
+      cropBoxes = [];
+
+      if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
+        const arrayBuffer = await file.arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+        const page = await pdf.getPage(1);
+        // 使用 2.5 倍縮放確保染色體條紋極度清晰
+        const viewport = page.getViewport({ scale: 2.5 });
+        pdfCanvas.width = viewport.width;
+        pdfCanvas.height = viewport.height;
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+      } else {
+        const img = new Image();
+        img.src = URL.createObjectURL(file);
+        await new Promise((resolve) => (img.onload = resolve));
+        pdfCanvas.width = img.width;
+        pdfCanvas.height = img.height;
+        ctx.drawImage(img, 0, 0);
+      }
+
+      cleanImageData = ctx.getImageData(0, 0, pdfCanvas.width, pdfCanvas.height);
+      dropPlaceholder.classList.add("hidden");
+      canvasContainer.classList.remove("hidden");
+
+      autoDetectBtn.disabled = false;
+      sortHeightBtn.disabled = false;
+      downloadZipBtn.disabled = false;
+
+      fitCanvasToWrapper();
+      redrawCanvas();
+      renderPreviews();
+      setStatus("檔案載入完成！可點擊「✨ 自動偵測全圖染色體」，或使用縮放工具放大後手動框選。");
+    }
+
+    /**
+     * 自動連通域偵測 (Connected Component Labeling)
+     * 掃描全畫面（不再區分左右二側），自動偵測所有染色體物件
+     */
+    autoDetectBtn.addEventListener("click", () => {
+      if (!cleanImageData) return;
+      setStatus("正在執行全畫面影像二值化與連通域偵測，請稍候...");
+
+      setTimeout(() => {
+        const w = cleanImageData.width;
+        const h = cleanImageData.height;
+        const data = cleanImageData.data;
+
+        // 全畫面掃描（僅保留極細邊界避免外框線干擾）
+        const yStart = Math.floor(h * 0.02);
+        const yEnd = Math.floor(h * 0.98);
+        const xStart = Math.floor(w * 0.02);
+        const xEnd = Math.floor(w * 0.98);
+
+        const visited = new Uint8Array(w * h);
+        const detected = [];
+        const darkThreshold = 205;
+
+        const isDark = (px, py) => {
+          const idx = (py * w + px) * 4;
+          return data[idx] < darkThreshold || data[idx + 1] < darkThreshold || data[idx + 2] < darkThreshold;
+        };
+
+        // 膨脹半徑（將同一條染色體的條紋區塊連接成單一物件）
+        const radius = Math.max(3, Math.round(Math.min(w, h) * 0.0035));
+
+        for (let y = yStart; y < yEnd; y += 2) {
+          for (let x = xStart; x < xEnd; x += 2) {
+            const pIdx = y * w + x;
+            if (visited[pIdx] || !isDark(x, y)) continue;
+
+            // BFS 連通域搜尋
+            let minX = x, maxX = x, minY = y, maxY = y;
+            const queue = [[x, y]];
+            visited[pIdx] = 1;
+            let pixelCount = 0;
+
+            while (queue.length > 0) {
+              const [cx, cy] = queue.shift();
+              pixelCount++;
+              if (cx < minX) minX = cx;
+              if (cx > maxX) maxX = cx;
+              if (cy < minY) minY = cy;
+              if (cy > maxY) maxY = cy;
+
+              for (let dy = -radius; dy <= radius; dy += 2) {
+                const ny = cy + dy;
+                if (ny < yStart || ny >= yEnd) continue;
+                for (let dx = -radius; dx <= radius; dx += 2) {
+                  const nx = cx + dx;
+                  if (nx < xStart || nx >= xEnd) continue;
+                  const nIdx = ny * w + nx;
+                  if (!visited[nIdx] && isDark(nx, ny)) {
+                    visited[nIdx] = 1;
+                    queue.push([nx, ny]);
+                  }
+                }
+              }
+            }
+
+            const boxW = maxX - minX;
+            const boxH = maxY - minY;
+            // 過濾掉微小雜點或過大邊框
+            if (boxW >= 12 && boxH >= 18 && boxW < w * 0.25 && boxH < h * 0.30 && pixelCount > 25) {
+              const pad = 6;
+              detected.push({
+                id: `box_${Date.now()}_${detected.length}`,
+                x: Math.max(0, minX - pad),
+                y: Math.max(0, minY - pad),
+                w: Math.min(w - minX, boxW + pad * 2),
+                h: Math.min(h - minY, boxH + pad * 2),
+                indexNum: detected.length + 1,
+                fileName: ""
+              });
+            }
+          }
+        }
+
+        // 依閱讀順序（由上而下、由左而右）初步排序並套用預設命名
+        detected.sort((a, b) => (Math.abs(a.y - b.y) < 35 ? a.x - b.x : a.y - b.y));
+        detected.forEach((b, i) => {
+          b.indexNum = i + 1;
+          b.fileName = getDefaultFileName(b.indexNum);
+        });
+
+        cropBoxes = detected;
+        redrawCanvas();
+        renderPreviews();
+        setStatus(`全畫面自動偵測完成！共找到 ${cropBoxes.length} 個物件。可點擊「依長度排序 (1→23)」或手動增刪微調。`);
+      }, 40);
+    });
+
+    // 依染色體垂直高度由長到短排序 (1 -> 23)
+    sortHeightBtn.addEventListener("click", () => {
+      if (cropBoxes.length === 0) return;
+      cropBoxes.sort((a, b) => b.h - a.h);
+      cropBoxes.forEach((b, i) => {
+        b.indexNum = i + 1;
+        b.fileName = getDefaultFileName(b.indexNum);
+      });
+      redrawCanvas();
+      renderPreviews();
+      const sexLabel = presetSelect.value === "chromoY" ? "chromosomeY" : "karyogramX";
+      setStatus(`已依長度由大到小重新編號（1 為最長，第 23 張自動命名為 ${sexLabel}）。`);
+    });
+
+    clearBoxesBtn.addEventListener("click", () => {
+      cropBoxes = [];
+      redrawCanvas();
+      renderPreviews();
+      setStatus("已清除全部框選。");
+    });
+
+    // 取得相對於原始高解析度 Canvas 的精確座標（不受縮放影響）
+    function getCanvasCoords(e) {
+      const rect = pdfCanvas.getBoundingClientRect();
+      const scaleX = pdfCanvas.width / rect.width;
+      const scaleY = pdfCanvas.height / rect.height;
+      return {
+        x: (e.clientX - rect.left) * scaleX,
+        y: (e.clientY - rect.top) * scaleY
+      };
+    }
+
+    // 阻止右鍵選單以便右鍵拖曳平移畫布
+    pdfCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    pdfCanvas.addEventListener("mousedown", (e) => {
+      if (!cleanImageData) return;
+
+      // 空白鍵 + 左鍵，或滑鼠右鍵/中鍵 -> 進入平移模式
+      if (isSpacePressed || e.button === 1 || e.button === 2) {
+        isPanning = true;
+        panStartX = e.clientX;
+        panStartY = e.clientY;
+        panScrollLeft = canvasWrapper.scrollLeft;
+        panScrollTop = canvasWrapper.scrollTop;
+        pdfCanvas.classList.add("grabbing-cursor");
+        return;
+      }
+
+      if (e.button !== 0) return;
+      const pos = getCanvasCoords(e);
+      startX = pos.x;
+      startY = pos.y;
+      isDrawing = true;
+      currentRect = { x: startX, y: startY, w: 0, h: 0 };
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (isPanning) {
+        const dx = e.clientX - panStartX;
+        const dy = e.clientY - panStartY;
+        canvasWrapper.scrollLeft = panScrollLeft - dx;
+        canvasWrapper.scrollTop = panScrollTop - dy;
+        return;
+      }
+
+      if (!isDrawing) return;
+      const pos = getCanvasCoords(e);
+      // 限制座標在畫布範圍內
+      const clampedX = Math.max(0, Math.min(pdfCanvas.width, pos.x));
+      const clampedY = Math.max(0, Math.min(pdfCanvas.height, pos.y));
+      currentRect = {
+        x: Math.min(startX, clampedX),
+        y: Math.min(startY, clampedY),
+        w: Math.abs(clampedX - startX),
+        h: Math.abs(clampedY - startY)
+      };
+      redrawCanvas();
+    });
+
+    window.addEventListener("mouseup", (e) => {
+      if (isPanning) {
+        isPanning = false;
+        pdfCanvas.classList.remove("grabbing-cursor");
+        return;
+      }
+
+      if (!isDrawing) return;
+      isDrawing = false;
+      const pos = getCanvasCoords(e);
+      const dist = Math.hypot(pos.x - startX, pos.y - startY);
+
+      if (dist < 6) {
+        // 視為單擊：若點在現有框內則刪除該框
+        const hitIdx = cropBoxes.findIndex(
+          (b) => pos.x >= b.x && pos.x <= b.x + b.w && pos.y >= b.y && pos.y <= b.y + b.h
+        );
+        if (hitIdx !== -1) {
+          cropBoxes.splice(hitIdx, 1);
+          setStatus("已刪除選取的框選區域。");
+        }
+      } else if (currentRect && currentRect.w > 6 && currentRect.h > 6) {
+        // 新增手動框選
+        const nextNum = cropBoxes.length + 1;
+        const defaultName = getDefaultFileName(nextNum);
+        cropBoxes.push({
+          id: `manual_${Date.now()}`,
+          x: Math.round(currentRect.x),
+          y: Math.round(currentRect.y),
+          w: Math.round(currentRect.w),
+          h: Math.round(currentRect.h),
+          indexNum: nextNum,
+          fileName: defaultName
+        });
+        setStatus(`已新增手動框選：${defaultName}.png`);
+      }
+
+      currentRect = null;
+      redrawCanvas();
+      renderPreviews();
+    });
+
+    function redrawCanvas() {
+      if (!cleanImageData) return;
+      ctx.putImageData(cleanImageData, 0, 0);
+
+      // 繪製所有已確認的紅框與檔名標籤
+      ctx.lineWidth = Math.max(2, Math.round(pdfCanvas.width * 0.0018));
+      const fontSize = Math.max(16, Math.round(pdfCanvas.width * 0.013));
+      ctx.font = `bold ${fontSize}px sans-serif`;
+
+      cropBoxes.forEach((b) => {
+        ctx.strokeStyle = "#ef4444";
+        ctx.strokeRect(b.x, b.y, b.w, b.h);
+
+        // 顯示精簡標籤（例如 1, 22, Y, X 或自訂名稱）
+        const shortTag = b.fileName.replace(/^chromosome|^karyogram/i, "") || b.fileName;
+        const textWidth = ctx.measureText(shortTag).width;
+        const tagH = fontSize + 6;
+        const tagW = Math.max(28, textWidth + 10);
+
+        ctx.fillStyle = "#ef4444";
+        ctx.fillRect(b.x, Math.max(0, b.y - tagH), tagW, tagH);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(shortTag, b.x + 5, Math.max(fontSize, b.y - 5));
+      });
+
+      // 繪製拖曳中的即時虛線框
+      if (currentRect) {
+        ctx.save();
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = Math.max(2, Math.round(pdfCanvas.width * 0.002));
+        ctx.setLineDash([8, 5]);
+        ctx.strokeRect(currentRect.x, currentRect.y, currentRect.w, currentRect.h);
+        ctx.restore();
+      }
+    }
+
+    /**
+     * 將指定框選區域裁切並執行白底透明化處理
+     */
+    function extractTransparentCanvas(box) {
+      const tempCanvas = document.createElement("canvas");
+      tempCanvas.width = Math.max(1, Math.round(box.w));
+      tempCanvas.height = Math.max(1, Math.round(box.h));
+      const tCtx = tempCanvas.getContext("2d");
+
+      // 從原始未畫紅框的 cleanImageData 擷取像素
+      const offscreen = document.createElement("canvas");
+      offscreen.width = cleanImageData.width;
+      offscreen.height = cleanImageData.height;
+      offscreen.getContext("2d").putImageData(cleanImageData, 0, 0);
+
+      tCtx.drawImage(
+        offscreen,
+        box.x, box.y, box.w, box.h,
+        0, 0, tempCanvas.width, tempCanvas.height
+      );
+
+      const imgData = tCtx.getImageData(0, 0, tempCanvas.width, tempCanvas.height);
+      const d = imgData.data;
+      const thresh = parseInt(thresholdRange.value, 10);
+
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i];
+        const g = d[i + 1];
+        const b = d[i + 2];
+        const brightness = (r + g + b) / 3;
+        if (brightness >= thresh) {
+          d[i + 3] = 0; // 完全透明
+        } else if (brightness >= thresh - 20) {
+          // 邊緣柔化抗鋸齒
+          d[i + 3] = Math.round(((thresh - brightness) / 20) * 255);
+        }
+      }
+
+      tCtx.putImageData(imgData, 0, 0);
+      return tempCanvas;
+    }
+
+    function renderPreviews() {
+      previewGrid.innerHTML = "";
+      countBadge.textContent = `已擷取 ${cropBoxes.length} / 23 張`;
+
+      cropBoxes.forEach((box, idx) => {
+        const card = document.createElement("div");
+        card.className = "bg-slate-800 border border-slate-700 rounded-lg p-2 flex flex-col items-center gap-1.5";
+
+        const thumbWrap = document.createElement("div");
+        thumbWrap.className = "checkerboard w-full h-24 rounded flex items-center justify-center overflow-hidden p-1";
+        const transparentCanvas = extractTransparentCanvas(box);
+        transparentCanvas.style.maxHeight = "100%";
+        transparentCanvas.style.maxWidth = "100%";
+        transparentCanvas.style.objectFit = "contain";
+        thumbWrap.appendChild(transparentCanvas);
+
+        const ctrlRow = document.createElement("div");
+        ctrlRow.className = "w-full flex items-center justify-between gap-1 text-xs";
+
+        // 完整檔名輸入框（支援 chromosome1~22+Y、karyogram1~22+X 或任意自訂名稱）
+        const nameInput = document.createElement("input");
+        nameInput.type = "text";
+        nameInput.value = box.fileName;
+        nameInput.title = "可直接編輯輸出檔名（不含 .png）";
+        nameInput.className = "w-full min-w-0 bg-slate-900 border border-slate-600 rounded px-1.5 py-0.5 text-center text-sky-300 font-bold text-[11px] focus:outline-none focus:border-sky-400";
+        nameInput.addEventListener("change", (e) => {
+          const cleanName = e.target.value.trim().replace(/\.png$/i, "");
+          if (cleanName) {
+            cropBoxes[idx].fileName = cleanName;
+            redrawCanvas();
+          } else {
+            e.target.value = cropBoxes[idx].fileName;
+          }
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.textContent = "✕";
+        delBtn.title = "刪除此項";
+        delBtn.className = "text-rose-400 hover:text-rose-300 px-1 shrink-0";
+        delBtn.addEventListener("click", () => {
+          cropBoxes.splice(idx, 1);
+          redrawCanvas();
+          renderPreviews();
+        });
+
+        ctrlRow.appendChild(nameInput);
+        ctrlRow.appendChild(delBtn);
+
+        card.appendChild(thumbWrap);
+        card.appendChild(ctrlRow);
+        previewGrid.appendChild(card);
+      });
+    }
+
+    /**
+     * 一鍵打包下載 ZIP 檔案 (內含 PIC/ 資料夾與所有已命名之透明底 PNG)
+     */
+    downloadZipBtn.addEventListener("click", async () => {
+      if (cropBoxes.length === 0) {
+        setStatus("尚未擷取任何染色體框選區域，無法打包！");
+        return;
+      }
+
+      setStatus("正在產生透明底 PNG 並打包 ZIP 壓縮檔，請稍候...");
+      const zip = new JSZip();
+      const picFolder = zip.folder("PIC");
+
+      for (const box of cropBoxes) {
+        const c = extractTransparentCanvas(box);
+        const blob = await new Promise((resolve) => c.toBlob(resolve, "image/png"));
+        const safeName = box.fileName.replace(/[\\/:*?"<>|]/g, "_") || `item_${box.indexNum}`;
+        picFolder.file(`${safeName}.png`, blob);
+      }
+
+      const zipSuffix = presetSelect.value === "chromoY" ? "chromosomes" : "karyogram";
+      const content = await zip.generateAsync({ type: "blob" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(content);
+      link.download = `PIC_${zipSuffix}.zip`;
+      link.click();
+
+      setStatus(`打包完成！已下載 PIC_${zipSuffix}.zip（內含 ${cropBoxes.length} 張透明底 PNG）。`);
+    });
+  </script>
+</body>
+</html>
